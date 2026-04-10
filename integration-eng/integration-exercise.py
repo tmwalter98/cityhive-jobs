@@ -1,3 +1,4 @@
+import argparse
 import csv
 import io
 import json
@@ -13,7 +14,35 @@ from bs4 import BeautifulSoup
 # 2. Then, parse the URL for the csv file located in the S3 bucket (as part of the script, not by hand)
 # 3. Make a GET request to Amazon's S3 with the details from #2 and save the to `local_file_path`
 HTML_FILE_URL = "https://bitbucket.org/cityhive/jobs/raw/47fb39b480e7e5b588a5f57e6e068cea9fcbfcb2/integration-eng/integration-entryfile.html"
-local_file_path = "./cache/inventory_export_sample_exercise.csv"
+LOCAL_FILE_PATH = "./inventory.csv"
+
+
+def save_inventory_file(source_url: str, file_path: str) -> None:
+  with httpx.Client() as client:
+    # Get HTML file with CSV object location details
+    res = client.get(source_url)
+    res.raise_for_status()
+
+    # Parse HTML File, extract CSV location vars
+    soup = BeautifulSoup(res.content, "html.parser")
+
+    bucket = soup.find(id="bucket-value").get_text(strip=True)
+    region = soup.find(id="region-value")["data-region"]
+
+    object_div = soup.find(id="object-value")
+    top_path_span = object_div.find("span", class_="path")
+    path_parts = [s.get_text(strip=True) for s in top_path_span.find_all("span", class_="path")]
+    object_path = "/" + "/".join(path_parts)
+
+    # Build S3 object location
+    url = f"https://{bucket}.s3.{region}.amazonaws.com{object_path}"
+
+    # Get S3 object
+    res1 = client.get(url)
+    res1.raise_for_status()
+
+    with open(file_path, "w", encoding="utf-8") as f:
+      f.write(res1.text)
 
 
 def load_inventory_file(source_url: str) -> io.StringIO:
@@ -113,6 +142,29 @@ def parse_file(file_text: io.StringIO) -> List[Dict[str, Any]]:
   return results0
 
 
+def post_process_file(inventory: List[Dict[str, Any]], year_filter: int = 2020) -> List[Dict[str, Any]]:
+  """Adds `duplicate` tag and filters for year."""
+
+  # duplicate_sku if the input file contains the same ItemNum for multiple rows.
+  # -> This is flagging duplicates before filtering sell year
+  skus = Counter()
+  for i in inventory:
+    skus[i["sku"]] += 1
+  for i in inventory:
+    if skus[i["sku"]] > 1:
+      i["tags"].append("duplicate_sku")
+
+  # The output should only contain item that were sold during 2020
+  # We will assume that "sold during 2020" means a sale was made for the item. The only col we have indicating sale is 'Last_Sold'
+  # Alternatively, I could see this as any item with year 2020 falling within range 'ReleaseDate' and 'Last_Sold,' but we will filter for the latter.
+  # -> Aware this returns `last_sold` field. I would verify this is ok to do.
+  inventory1 = []
+  for r in inventory:
+    if isinstance(r["last_sold"], datetime) and r["last_sold"].year == year_filter:
+      inventory1.append(r)
+  return inventory1
+
+
 # START Storage and Validation API
 def generate_csv(data: List[Dict[str, Any]], out_file_path: str) -> None:
   """Writes a list of dicts to a CSV file, inferring headers from the first record.
@@ -168,34 +220,28 @@ def list_uploads() -> List[Dict[str, Any]]:
 
 # END Storage and Validation API
 
-
 if __name__ == "__main__":
-  file_text = load_inventory_file(source_url=HTML_FILE_URL)
+  parser = argparse.ArgumentParser(description="Inventory data tool")
+  parser.add_argument(
+    "command",
+    choices=["generate_csv", "upload", "list_uploads"],
+    help="Action to perform",
+  )
+  args = parser.parse_args()
 
-  inventory = parse_file(file_text=file_text)
+  if args.command == "generate_csv":
+    file_text = load_inventory_file(source_url=HTML_FILE_URL)
 
-  # duplicate_sku if the input file contains the same ItemNum for multiple rows.
-  # -> This is flagging duplicates before filtering sell year
-  skus = Counter()
-  for i in inventory:
-    skus[i["sku"]] += 1
-  for i in inventory:
-    if skus[i["sku"]] > 1:
-      i["tags"].append("duplicate_sku")
+    inventory = parse_file(file_text=file_text)
+    inventory_processed = post_process_file(inventory=inventory)
 
-  # The output should only contain item that were sold during 2020
-  # We will assume that "sold during 2020" means a sale was made for the item. The only col we have indicating sale is 'Last_Sold'
-  # Alternatively, I could see this as any item with year 2020 falling within range 'ReleaseDate' and 'Last_Sold,' but we will filter for the latter.
-  # -> Aware this returns `last_sold` field. I would verify this is ok to do.
-  inventory2 = []
-  for r in inventory:
-    if isinstance(r["last_sold"], datetime) and r["last_sold"].year == 2020:
-      inventory2.append(r)
-
-  generate_csv(inventory2, "inventory.csv")
-  upload(inventory2)
-
-  list_uploads_data = list_uploads()
-  print(json.dumps(list_uploads_data, indent=4))
+    generate_csv(inventory_processed, LOCAL_FILE_PATH)
+  elif args.command == "upload":
+    with open(LOCAL_FILE_PATH, mode="r", encoding="utf-8") as fp:
+      data = list(csv.DictReader(f=fp))
+    upload(data=data)
+  elif args.command == "list_uploads":
+    list_uploads_data = list_uploads()
+    print(json.dumps(list_uploads_data, indent=4))
 
   print("Finished!")
