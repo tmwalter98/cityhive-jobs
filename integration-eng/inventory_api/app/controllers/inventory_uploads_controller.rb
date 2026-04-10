@@ -3,6 +3,7 @@ class InventoryUploadsController < ApplicationController
   def create
     batch_id = SecureRandom.uuid
     units_params = params.require(:inventory_uploads)
+    now = Time.now.utc
 
     units = units_params.map do |attrs|
       InventoryUnit.new(attrs.permit(
@@ -11,12 +12,16 @@ class InventoryUploadsController < ApplicationController
       ).merge(batch_id: batch_id))
     end
 
-    if units.all?(&:valid?) && units.all?(&:save)
-      render json: { batch_id: batch_id, created: units.size }, status: :created
-    else
-      errors = units.reject(&:valid?).flat_map { |u| u.errors.full_messages }
-      render json: { errors: errors }, status: :unprocessable_entity
+    invalid = units.reject(&:valid?)
+    if invalid.any?
+      errors = invalid.flat_map { |u| u.errors.full_messages }
+      return render json: { errors: errors }, status: :unprocessable_entity
     end
+
+    docs = units.map { |u| u.as_document.merge("created_at" => now, "updated_at" => now) }
+    InventoryUnit.collection.insert_many(docs)
+
+    render json: { batch_id: batch_id, created: docs.size }, status: :created
   end
 
   # GET /inventory_uploads.json
